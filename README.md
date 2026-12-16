@@ -23,6 +23,7 @@ lfmclean clean|packages|purge|keep|history   # open a screen directly
 lfmclean clean --ids xcode.derived-data,gradle.caches --yes   # no screens, for scripts
 lfmclean clean --ids xcode.instruments-cache --dry-run        # Instruments caches and leftovers
 lfmclean purge --paths ~/Code --json          # project build folders and .trace recordings found, nothing removed
+lfmclean purge --all --json                    # the same, searching your whole home folder
 lfmclean --dry-run        # on any command: show what would be removed, remove nothing
 lfmclean --permanent      # remove for good instead of moving to the Trash
 lfmclean scan             # caches found and their sizes, grouped like Xcode / Android / Gradle & Kotlin
@@ -86,6 +87,12 @@ the details are written to `~/Library/Logs/lfmclean/crash.log`. Please include i
   `GRADLE_USER_HOME` names, and stops searching a folder after a minute. A `build` folder with files that git tracks, or with content Gradle does not
   generate, is offered as **caution**, not as safe. Git is asked with the repository's own hooks and
   `fsmonitor` turned off, so a downloaded project cannot run anything.
+- `purge` also offers `node_modules` folders (beside a `package.json`, **caution**: `npm install` has to
+  run again) and Cargo `target` folders (beside a `Cargo.toml` and holding Cargo's own output,
+  **safe**: the next build compiles again). A `target` of Maven or sbt is never offered. Tick the ones
+  you want in the Purge screen, as with any build folder. `purge --all` searches the whole home folder
+  instead of the usual project folders, with a longer limit (five minutes); it still skips `Library`,
+  hidden folders and other volumes.
 - `purge` also offers Instruments recordings (`.trace` bundles, such as the `Launch_*.trace` that
   `xctrace record` writes), as **caution**: a recording cannot be made again. A recording is offered
   in the folder it is in, never one placed straight into `~/Documents`, `~/Desktop` or `~/Downloads`.

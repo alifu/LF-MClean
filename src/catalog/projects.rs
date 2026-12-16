@@ -67,4 +67,22 @@ pub(super) const TARGETS: &[Target] = &[
         kind: Kind::Paths,
         sources: &[],
     },
+    Target {
+        id: "purge.node-modules",
+        name: "Node.js node_modules folders",
+        category: Category::Projects,
+        safety: Safety::Caution,
+        effect: "`npm install` (or yarn, pnpm) has to run again, which needs the network or its cache.",
+        kind: Kind::Paths,
+        sources: &[],
+    },
+    Target {
+        id: "purge.cargo-target",
+        name: "Cargo target folders",
+        category: Category::Projects,
+        safety: Safety::Safe,
+        effect: "The next `cargo build` compiles the crate and its dependencies again.",
+        kind: Kind::Paths,
+        sources: &[],
+    },
 ];

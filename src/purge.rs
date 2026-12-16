@@ -13,8 +13,8 @@ use jwalk::WalkDir;
 use crate::command::{CommandRunner, SystemRunner};
 use crate::env::Env;
 use crate::guard::{
-    self, IOS_APP, MAX_DEPTH_IN_PROJECT, MODULE_FILES, SETTINGS_FILES, SafePath, TRACE_SUFFIX,
-    is_trace_bundle,
+    self, CARGO_FILE, IOS_APP, MAX_DEPTH_IN_PROJECT, MODULE_FILES, PACKAGE_FILE, SETTINGS_FILES,
+    SafePath, TRACE_SUFFIX, is_trace_bundle,
 };
 use crate::keep::folded;
 use crate::packages::DEFAULT_PROJECT_FOLDERS;
@@ -38,6 +38,12 @@ const MAX_ENTRIES: usize = 400_000;
 /// The search of one folder stops after this long. Folders on another volume (a network share, an
 /// iCloud mount) are not entered at all, which is what stalls.
 const MAX_SEARCH_TIME: Duration = Duration::from_secs(60);
+/// The limits for a search of the whole home folder, which holds far more than the usual project
+/// folders do.
+const MAX_ENTRIES_WHOLE_HOME: usize = 3_000_000;
+const MAX_SEARCH_TIME_WHOLE_HOME: Duration = Duration::from_secs(300);
+/// The folder Cargo puts its output in, which is not searched when a `Cargo.toml` is beside it.
+const CARGO_OUTPUT: &str = "target";
 /// Problems listed; more are counted.
 const MAX_PROBLEMS: usize = 100;
 /// What Gradle and the Kotlin and Android plugins put at the top of a `build` folder.
@@ -105,6 +111,28 @@ struct Seen {
     settings_dirs: BTreeSet<PathBuf>,
     /// Instruments recordings (`.trace` bundles), which are not searched inside.
     traces: BTreeSet<PathBuf>,
+    /// Folders with a `package.json`, where a `node_modules` may be.
+    node_dirs: BTreeSet<PathBuf>,
+    /// Folders with a `Cargo.toml`, where a `target` may be.
+    cargo_dirs: BTreeSet<PathBuf>,
+}
+
+/// What one project folder may hold, found by the search.
+#[derive(Debug, Default)]
+struct Finds {
+    /// Gradle module folders.
+    modules: Vec<PathBuf>,
+    /// Instruments recordings.
+    traces: Vec<PathBuf>,
+    /// Folders of other tools (`node_modules`, `target`) with the target that offers them.
+    others: Vec<(PathBuf, &'static str)>,
+}
+
+/// How long and how far a search of one folder goes.
+#[derive(Debug, Clone, Copy)]
+struct Limits {
+    entries: usize,
+    time: Duration,
 }
 
 /// One project and the folders `purge` can remove from it.
@@ -146,6 +174,14 @@ pub fn default_folders(env: &Env) -> Vec<PathBuf> {
         // As on disk, so a folder that is a link does not have every project refused.
         .map(|folder| folder.canonicalize().unwrap_or(folder))
         .collect()
+}
+
+/// The whole home folder, for `--all`: every project in it is searched, not only those in the
+/// usual project folders. `Library`, hidden folders and other volumes are still not entered.
+#[must_use]
+pub fn whole_home(env: &Env) -> Vec<PathBuf> {
+    let home = env.home();
+    vec![home.canonicalize().unwrap_or_else(|_| home.to_path_buf())]
 }
 
 /// The folders named with `--paths`: `~/…` or absolute, existing, and inside the home folder.
@@ -204,10 +240,22 @@ pub fn find_projects_with(
 ) -> Found {
     let mut found = Found::default();
     let mut seen = Seen::default();
+    let home = env.home().canonicalize().ok();
     for folder in folders.iter().filter(|folder| folder.is_dir()) {
-        walk(folder, gradle_home, &mut seen, &mut found.problems);
+        let limits = if home.as_deref() == Some(folder.as_path()) {
+            Limits {
+                entries: MAX_ENTRIES_WHOLE_HOME,
+                time: MAX_SEARCH_TIME_WHOLE_HOME,
+            }
+        } else {
+            Limits {
+                entries: MAX_ENTRIES,
+                time: MAX_SEARCH_TIME,
+            }
+        };
+        walk(folder, gradle_home, limits, &mut seen, &mut found.problems);
     }
-    let mut by_root: BTreeMap<PathBuf, (Vec<PathBuf>, Vec<PathBuf>)> = BTreeMap::new();
+    let mut by_root: BTreeMap<PathBuf, Finds> = BTreeMap::new();
     for dir in &seen.gradle_dirs {
         // The outermost settings file owns the build, so a composite build (`build-logic`) is part
         // of its project, and keeping the project keeps it.
@@ -219,7 +267,7 @@ pub fn find_projects_with(
         by_root
             .entry(root.to_path_buf())
             .or_default()
-            .0
+            .modules
             .push(dir.clone());
     }
     // A recording belongs to the folder it is in, shown as a project of its own unless that
@@ -229,12 +277,29 @@ pub fn find_projects_with(
             by_root
                 .entry(folder.to_path_buf())
                 .or_default()
-                .1
+                .traces
                 .push(trace.clone());
         }
     }
-    for (root, (modules, traces)) in by_root {
-        let (project, problems) = project_at(env, &root, &modules, &traces, runner, gradle_home);
+    // `node_modules` and `target` belong to the folder that holds the file naming them.
+    let others = seen
+        .node_dirs
+        .iter()
+        .map(|dir| (dir, "node_modules", "purge.node-modules"))
+        .chain(
+            seen.cargo_dirs
+                .iter()
+                .map(|dir| (dir, CARGO_OUTPUT, "purge.cargo-target")),
+        );
+    for (dir, name, target) in others {
+        by_root
+            .entry(dir.clone())
+            .or_default()
+            .others
+            .push((dir.join(name), target));
+    }
+    for (root, finds) in by_root {
+        let (project, problems) = project_at(env, &root, &finds, runner, gradle_home);
         found.problems.extend(problems);
         found.projects.extend(project);
     }
@@ -249,24 +314,32 @@ pub fn find_projects_with(
     found
 }
 
-fn walk(folder: &Path, gradle_home: Option<&Path>, seen: &mut Seen, problems: &mut Vec<String>) {
+fn walk(
+    folder: &Path,
+    gradle_home: Option<&Path>,
+    limits: Limits,
+    seen: &mut Seen,
+    problems: &mut Vec<String>,
+) {
     let device = fs::metadata(folder).map(|meta| meta.dev()).ok();
     let skipped_home = gradle_home.map(folded);
-    let deadline = Instant::now() + MAX_SEARCH_TIME;
+    let deadline = Instant::now() + limits.time;
     let walk = WalkDir::new(folder)
         .max_depth(MAX_DEPTH)
         .skip_hidden(true)
         .follow_links(false)
         .sort(true)
         .process_read_dir(move |_, _, (), children| {
+            // Cargo's output is found by the `Cargo.toml` beside it and is never searched.
+            let is_cargo_folder = children.iter().flatten().any(|entry| {
+                entry.file_type.is_file() && entry.file_name.to_str() == Some(CARGO_FILE)
+            });
             children.retain(|child| {
                 child.as_ref().map_or(true, |entry| {
                     !(entry.file_type.is_dir()
-                        && (entry
-                            .file_name
-                            .to_str()
-                            .is_some_and(|name| NOT_ENTERED.contains(&name))
-                            || skipped_home.as_ref() == Some(&folded(&entry.path()))
+                        && (entry.file_name.to_str().is_some_and(|name| {
+                            NOT_ENTERED.contains(&name) || (is_cargo_folder && name == CARGO_OUTPUT)
+                        }) || skipped_home.as_ref() == Some(&folded(&entry.path()))
                             || on_another_volume(entry, device)))
                 })
             });
@@ -285,7 +358,7 @@ fn walk(folder: &Path, gradle_home: Option<&Path>, seen: &mut Seen, problems: &m
             ));
             break;
         }
-        if count >= MAX_ENTRIES {
+        if count >= limits.entries {
             problems.push(format!(
                 "{} was searched only in part: it has too many entries",
                 folder.display()
@@ -324,6 +397,10 @@ fn walk(folder: &Path, gradle_home: Option<&Path>, seen: &mut Seen, problems: &m
             seen.gradle_dirs.insert(dir);
         } else if MODULE_FILES.contains(&name) {
             seen.gradle_dirs.insert(dir);
+        } else if name == PACKAGE_FILE {
+            seen.node_dirs.insert(dir);
+        } else if name == CARGO_FILE {
+            seen.cargo_dirs.insert(dir);
         }
     }
 }
@@ -340,21 +417,27 @@ fn on_another_volume(entry: &jwalk::DirEntry<((), ())>, device: Option<u64>) -> 
     entry.metadata().map_or(true, |meta| meta.dev() != device)
 }
 
-/// The project whose folder is `root`, whose Gradle folders are `modules` and which holds the
-/// Instruments recordings `traces`, with its removable folders; `None` when it has none.
+/// The project whose folder is `root` and which holds `finds`, with its removable folders; `None`
+/// when it has none.
 fn project_at(
     env: &Env,
     root: &Path,
-    modules: &[PathBuf],
-    traces: &[PathBuf],
+    finds: &Finds,
     runner: &dyn CommandRunner,
     gradle_home: Option<&Path>,
 ) -> (Option<Project>, Vec<String>) {
     // The guard names paths as they are on disk; the project folder must be named the same way.
     let root = &root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let mut candidates = gradle_candidates(root, modules);
+    let mut candidates = gradle_candidates(root, &finds.modules);
     candidates.extend(
-        traces
+        finds
+            .others
+            .iter()
+            .filter_map(|(path, target)| Some((root.join(path.file_name()?), *target))),
+    );
+    candidates.extend(
+        finds
+            .traces
             .iter()
             .filter(|trace| is_trace_bundle(trace))
             .filter_map(|trace| trace.file_name())
@@ -569,6 +652,98 @@ mod tests {
         fx.dir(&format!("{rel}/iosApp/build/xcode-frameworks"));
         fx.file(&format!("{rel}/iosApp/Podfile"));
         fx.dir(&format!("{rel}/iosApp/Pods"));
+    }
+
+    fn node_project(fx: &Fixture, rel: &str) {
+        fx.file(&format!("{rel}/package.json"));
+        fx.file(&format!("{rel}/node_modules/left-pad/index.js"));
+    }
+
+    fn cargo_project(fx: &Fixture, rel: &str) {
+        fx.file(&format!("{rel}/Cargo.toml"));
+        fx.file(&format!("{rel}/target/CACHEDIR.TAG"));
+        fx.file(&format!("{rel}/target/debug/app"));
+    }
+
+    #[test]
+    fn a_node_project_offers_its_node_modules() {
+        let fx = Fixture::new();
+        node_project(&fx, "Documents/web");
+
+        let found = find_projects(&fx.env, &default_folders(&fx.env));
+
+        let [project] = &found.projects[..] else {
+            panic!("{found:?}")
+        };
+        assert_eq!(names(project), ["node_modules"]);
+        assert_eq!(project.items[0].target, "purge.node-modules");
+    }
+
+    #[test]
+    fn a_cargo_project_offers_its_target_and_does_not_search_inside_it() {
+        let fx = Fixture::new();
+        cargo_project(&fx, "Documents/tool");
+        // A `package.json` inside the output would be found if the folder were entered.
+        fx.file("Documents/tool/target/debug/build/pkg/package.json");
+        fx.dir("Documents/tool/target/debug/build/pkg/node_modules");
+
+        let found = find_projects(&fx.env, &default_folders(&fx.env));
+
+        let [project] = &found.projects[..] else {
+            panic!("{found:?}")
+        };
+        assert_eq!(names(project), ["target"]);
+        assert_eq!(project.items[0].target, "purge.cargo-target");
+    }
+
+    #[test]
+    fn a_target_folder_without_cargo_output_is_not_offered() {
+        let fx = Fixture::new();
+        fx.file("Documents/crate/Cargo.toml");
+        fx.file("Documents/crate/target/notes.txt");
+
+        let found = find_projects(&fx.env, &default_folders(&fx.env));
+
+        assert!(found.projects.is_empty(), "{found:?}");
+        assert_eq!(found.problems.len(), 1, "{found:?}");
+    }
+
+    #[test]
+    fn a_project_with_gradle_node_and_cargo_is_one_project() {
+        let fx = Fixture::new();
+        kmp(&fx, "Documents/App");
+        node_project(&fx, "Documents/App");
+        cargo_project(&fx, "Documents/App");
+
+        let found = find_projects(&fx.env, &default_folders(&fx.env));
+
+        let [project] = &found.projects[..] else {
+            panic!("{found:?}")
+        };
+        assert!(names(project).contains(&"node_modules"));
+        assert!(names(project).contains(&"target"));
+        assert!(names(project).contains(&"build"));
+    }
+
+    #[test]
+    fn the_whole_home_search_finds_projects_outside_the_usual_folders() {
+        let fx = Fixture::new();
+        node_project(&fx, "Desktop/old/site");
+        cargo_project(&fx, "Work/client/svc");
+        fx.file("Library/Foo/package.json");
+        fx.dir("Library/Foo/node_modules");
+
+        assert!(
+            find_projects(&fx.env, &default_folders(&fx.env))
+                .projects
+                .is_empty()
+        );
+
+        let found = find_projects(&fx.env, &whole_home(&fx.env));
+
+        let mut names: Vec<_> = found.projects.iter().map(|p| p.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["site", "svc"], "{found:?}");
     }
 
     fn names(project: &Project) -> Vec<&str> {

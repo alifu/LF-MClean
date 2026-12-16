@@ -13,6 +13,15 @@ pub(crate) const MODULE_FILES: &[&str] = &["build.gradle", "build.gradle.kts"];
 pub(crate) const IOS_APP: &str = "iosApp";
 const XCODE_SUFFIXES: &[&str] = &[".xcodeproj", ".xcworkspace"];
 const PODFILE: &str = "Podfile";
+/// The file that makes a folder a Node.js project, beside its `node_modules`.
+pub(crate) const PACKAGE_FILE: &str = "package.json";
+/// The file that makes a folder a Cargo package or workspace, beside its `target`.
+pub(crate) const CARGO_FILE: &str = "Cargo.toml";
+/// What Cargo leaves in a `target` folder: a tag file it writes itself, a cache of `rustc -vV`, or
+/// the folder of a build profile. A `target` that holds none of them is not Cargo output.
+const CARGO_TAG: &str = "CACHEDIR.TAG";
+const CARGO_RUSTC_INFO: &str = ".rustc_info.json";
+const CARGO_PROFILES: &[&str] = &["debug", "release"];
 /// The end of the name of an Instruments recording, which is a folder (a bundle).
 pub(crate) const TRACE_SUFFIX: &str = ".trace";
 /// A file and a folder every Instruments recording has, and other `.trace` folders do not.
@@ -27,6 +36,8 @@ pub(crate) const MAX_DEPTH_IN_PROJECT: usize = 8;
 /// - `build`: beside a Gradle file, or inside `iosApp` beside an Xcode project;
 /// - `.gradle`, `.kotlin`: directly in the project folder, beside a Gradle file;
 /// - `Pods`: in `iosApp`, beside a `Podfile`;
+/// - `node_modules`: directly in the project folder or a folder under it, beside a `package.json`;
+/// - `target`: beside a `Cargo.toml`, and holding what Cargo leaves there;
 /// - `*.trace`: an Instruments recording directly in the project folder (not a link).
 pub(super) fn is_removable_project_folder(entry: &Path, root: &Path) -> bool {
     let (Some(name), Some(parent)) = (entry.file_name().and_then(|n| n.to_str()), entry.parent())
@@ -47,9 +58,23 @@ pub(super) fn is_removable_project_folder(entry: &Path, root: &Path) -> bool {
         "build" => is_gradle_folder(parent) || (is_ios_app(parent) && has_xcode_project(parent)),
         ".gradle" | ".kotlin" => parent == root && is_gradle_folder(parent),
         "Pods" => is_ios_app(parent) && has_file(parent, PODFILE),
+        "node_modules" => has_file(parent, PACKAGE_FILE),
+        "target" => has_file(parent, CARGO_FILE) && is_cargo_target(entry),
         _ if name.ends_with(TRACE_SUFFIX) => parent == root && is_trace_bundle(entry),
         _ => false,
     }
+}
+
+/// True when `folder` is a real folder holding what Cargo leaves in `target`. A `target` of
+/// another tool (Maven, sbt) or a folder someone named so is refused.
+pub(crate) fn is_cargo_target(folder: &Path) -> bool {
+    let is_real_dir = |path: &Path| fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
+    is_real_dir(folder)
+        && (has_file(folder, CARGO_TAG)
+            || has_file(folder, CARGO_RUSTC_INFO)
+            || CARGO_PROFILES
+                .iter()
+                .any(|profile| is_real_dir(&folder.join(profile))))
 }
 
 /// True when `folder` is a real folder holding what every Instruments recording holds.
@@ -138,6 +163,55 @@ mod tests {
 
         assert!(!removable(&fx, "p/sub/Deep.trace", "p"));
         assert!(!removable(&fx, "p/Link.trace", "p"));
+    }
+
+    #[test]
+    fn node_modules_need_a_package_json_beside_them() {
+        let fx = Fixture::new();
+        fx.dir("web/node_modules/left-pad");
+        fx.dir("web/packages/ui/node_modules");
+        assert!(!removable(&fx, "web/node_modules", "web"));
+
+        fx.file("web/package.json");
+        fx.file("web/packages/ui/package.json");
+
+        assert!(removable(&fx, "web/node_modules", "web"));
+        assert!(removable(&fx, "web/packages/ui/node_modules", "web"));
+    }
+
+    #[test]
+    fn a_plain_file_named_node_modules_is_not_removable() {
+        let fx = Fixture::new();
+        fx.file("web/package.json");
+        fx.file("web/node_modules");
+
+        assert!(!removable(&fx, "web/node_modules", "web"));
+    }
+
+    #[test]
+    fn a_cargo_target_needs_cargo_toml_and_cargo_output() {
+        let fx = Fixture::new();
+        fx.dir("crate/target/debug");
+        assert!(!removable(&fx, "crate/target", "crate"));
+
+        fx.file("crate/Cargo.toml");
+        assert!(removable(&fx, "crate/target", "crate"));
+
+        fx.file("tagged/Cargo.toml");
+        fx.file("tagged/target/CACHEDIR.TAG");
+        assert!(removable(&fx, "tagged/target", "tagged"));
+    }
+
+    #[test]
+    fn a_target_that_is_not_cargo_output_is_not_removable() {
+        let fx = Fixture::new();
+        fx.file("crate/Cargo.toml");
+        fx.file("crate/target/notes.txt");
+        fx.file("mvn/pom.xml");
+        fx.dir("mvn/target/classes");
+
+        assert!(!removable(&fx, "crate/target", "crate"));
+        assert!(!removable(&fx, "mvn/target", "mvn"));
     }
 
     #[test]

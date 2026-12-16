@@ -72,12 +72,16 @@ pub enum Command {
     },
     /// Browse `CocoaPods` and Swift packages to delete or keep.
     Packages,
-    /// Find and remove the build folders of your projects.
+    /// Find and remove the build folders of your projects: Gradle `build`, Node.js
+    /// `node_modules` and Cargo `target`.
     Purge {
         /// Search these folders (inside your home folder) instead of ~/Documents, ~/Developer
         /// and ~/Projects, separated by commas.
         #[arg(long, value_delimiter = ',', value_name = "FOLDER,FOLDER")]
         paths: Vec<String>,
+        /// Search your whole home folder, not only the usual project folders.
+        #[arg(long, conflicts_with = "paths")]
+        all: bool,
         /// Print the projects found as JSON and remove nothing.
         #[arg(long)]
         json: bool,
@@ -111,9 +115,13 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> Result<()> {
             let runner = SystemRunner::default();
             headless::clean_ids(&Env::from_system()?, &runner, cli.mode(), ids, options, out)
         }
-        Some(Command::Purge { paths, json: true }) => {
+        Some(Command::Purge {
+            paths,
+            all,
+            json: true,
+        }) => {
             let env = Env::from_system()?;
-            headless::purge_json(&env, &folders_from(&env, paths)?, out)
+            headless::purge_json(&env, &folders_from(&env, paths, *all)?, out)
         }
         Some(Command::History { json }) if *json || !is_interactive() => {
             headless::history(&Env::from_system()?, *json, out)
@@ -128,7 +136,10 @@ pub fn run(cli: &Cli, out: &mut impl Write) -> Result<()> {
     }
 }
 
-fn folders_from(env: &Env, paths: &[String]) -> Result<Vec<std::path::PathBuf>> {
+fn folders_from(env: &Env, paths: &[String], all: bool) -> Result<Vec<std::path::PathBuf>> {
+    if all {
+        return Ok(purge::whole_home(env));
+    }
     if paths.is_empty() {
         return Ok(purge::default_folders(env));
     }
@@ -156,7 +167,9 @@ fn screen(command: &Command, mode: Mode) -> Result<()> {
     }
     let env = Env::from_system()?;
     let folders = match command {
-        Command::Purge { paths, .. } if !paths.is_empty() => Some(folders_from(&env, paths)?),
+        Command::Purge { paths, all, .. } if *all || !paths.is_empty() => {
+            Some(folders_from(&env, paths, *all)?)
+        }
         _ => None,
     };
     tui::run(&env, mode, screen, folders)

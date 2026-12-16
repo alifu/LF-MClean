@@ -10,7 +10,8 @@ mod project;
 mod rules;
 
 pub(crate) use project::{
-    IOS_APP, MAX_DEPTH_IN_PROJECT, MODULE_FILES, SETTINGS_FILES, TRACE_SUFFIX, is_trace_bundle,
+    CARGO_FILE, IOS_APP, MAX_DEPTH_IN_PROJECT, MODULE_FILES, PACKAGE_FILE, SETTINGS_FILES,
+    TRACE_SUFFIX, is_trace_bundle,
 };
 
 use std::fs::{self, Metadata};
